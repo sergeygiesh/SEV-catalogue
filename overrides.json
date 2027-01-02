@@ -1,0 +1,22 @@
+{
+  "checked": "02/01/2027",
+  "note": "Compared number by number with the public ROVER lists: 586 SEV entries and 940 SEV-type Model Reports in force. Used until the next successful scrape.",
+  "removedSevs": ["SEV-000737", "SEV-000962"],
+  "addMres": [
+    {
+      "num": "MRE-001037", "mk": "Mazda", "md": "Roadster", "b": "1/2005 - 12/2015", "h": "SYDNEY AVV PTY LTD",
+      "mn": "Mazda Roadster S with model no NCEC, soft-top convertible, 5-speed manual transmission, including facelift versions NC1, NC2, NC3",
+      "cn": "This vehicle Substantially Complies with ADR 79/02 - Emission Control for Light Vehicles using Japanese emissions as the basis of compliance.",
+      "sv": ["SEV-001106"]
+    },
+    {
+      "num": "MRE-001038", "mk": "Toyota", "md": "Estima Campervan", "b": "1/2006 - 12/2019", "h": "SHUI MIR PTY LTD",
+      "mn": "TOYOTA ESTIMA ACR55/GSR55/AHR20 SERIES AWD CAMPERVAN - 2AZ-FE 2.4LT PETROL, 2GR-FE 3.5LT PETROL & 2AZ-FXE 2.4LT HYBRID ENGINES - VEHICLE TO BE MODIFED INOT A CAMPERVAN AFTER IMPORTATION INTO AUSTRALIA",
+      "cn": "This Model Report approval provides eligibility for OEM vehicles being converted into campervans. This vehicle Substantially Complies with the Access to Living space requirements for campervans, as the side access door aperture is 1200mm tall which is under the 1400mm requirement. This vehicle Substantially Complies with ADR 11/00 and ADR 21/00 through the provision of MVSA evidence. This vehicle Substantially Complies with ADR 79/02 - Emission Control for Light Vehicles using Japanese emissions as the basis of compliance. Vehicles fitted with 2AZ-FXE engine from 11/2016 Substantially Comply with ADR 79/04 - Emission Control for Light Vehicles using Japanese emissions as the basis of compliance. - This Model Report approval is granted with the specified condition that only vehicles fitted with the 2AZ-FXE engine from 11/2016 with an odometer less than 80,000 kilometres may be modified in accordance with the associated Work Instructions.",
+      "sv": ["SEV-000599", "SEV-000912"]
+    }
+  ],
+  "addSevs": [
+    {"n": "SEV-001106", "mc": "NCEC", "v": "Roadster S", "vd": "2.0lt Petrol Engine, 5 Speed Manual, Soft Top Convertible", "ex": "31/08/2029", "cr": "Performance", "br": "01/2005 - 12/2015"}
+  ]
+}

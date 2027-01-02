@@ -8,24 +8,31 @@
 import { chromium } from 'playwright';
 import { writeFileSync } from 'node:fs';
 
-const BASE = 'https://www.rover.infrastructure.gov.au';
+const BASE = process.env.ROVER_BASE || 'https://www.rover.infrastructure.gov.au'; // env only for the local test
 const START = BASE + '/PublishedApprovals/MREApprovals/';
 const MIN_MRE = 50;   // sanity floor — abort (don't publish) if we get fewer
 const MIN_SEV = 50;
+const SEV_LIST = BASE + '/PublishedApprovals/SEVApprovals/';
+const MIN_IN_FORCE = 300; // the register had 586 entries in force on 02/01/2027
 
 const log = (...a) => console.log('[scrape]', ...a);
 
 const browser = await chromium.launch({ headless: true });
 const ctx = await browser.newContext({
-  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+  userAgent: 'Mozilla/5.0 (compatible; BestJDM-SEV-catalogue/2.0; +https://bestjdm.com.au)', // says who we are
   viewport: { width: 1366, height: 900 },
 });
 const page = await ctx.newPage();
 
 try {
   log('navigate', START);
-  await page.goto(START, { waitUntil: 'networkidle', timeout: 90000 });
+  const res = await page.goto(START, { waitUntil: 'networkidle', timeout: 90000 });
   await page.waitForTimeout(3000);
+  // Say what ROVER really answered. A refusal is reported, never worked around.
+  if (!(await page.$('#dropdown_3'))) {
+    const text = (await page.evaluate(() => document.body?.innerText || '')).replace(/\s+/g, ' ').slice(0, 200);
+    throw new Error(`ROVER did not serve the list: HTTP ${res?.status()} "${await page.title()}" ${text}`);
+  }
 
   // ===== BLOCK A: apply filters (SEV type + In Force) and capture the grid XHR =====
   const captured = await page.evaluate(async () => {
@@ -120,7 +127,9 @@ try {
           try {
             const r = await fetch('/PublishedApprovals/ModelReportDetails/?id=' + item.id, { credentials: 'same-origin' });
             if (!r.ok) { window.__ERRS.push({ num: item.num, e: 'HTTP ' + r.status }); continue; }
-            window.__MRE[item.num] = window.__parseMRE(await r.text());
+            const v = window.__parseMRE(await r.text());
+            if (!v.make || !v.model) { window.__ERRS.push({ num: item.num, e: 'not a report page' }); continue; }
+            window.__MRE[item.num] = v;
           } catch (e) { window.__ERRS.push({ num: item.num, e: String(e).slice(0, 80) }); }
         }
       };
@@ -137,14 +146,18 @@ try {
     if (st.fin) break;
     await page.waitForTimeout(5000);
   }
-  // retry pass for any errors (the worker skips already-fetched, so this top-up fills gaps)
-  await page.evaluate(async () => {
-    if (window.__ERRS.length) {
-      const retry = window.__LIST.filter(x => !window.__MRE[x.num]);
+  // top-up passes for failed pages; a report that still cannot be read stops the run,
+  // otherwise it would silently vanish from the catalogue
+  const missingMre = await page.evaluate(async () => {
+    const missing = () => window.__LIST.filter(x => !window.__MRE[x.num]);
+    for (let i = 0; i < 3 && missing().length; i++) {
+      await new Promise(r => setTimeout(r, 5000));
       window.__ERRS = [];
-      await window.__runMRE(retry, 6);
+      await window.__runMRE(missing(), 4);
     }
+    return missing().map(x => x.num);
   });
+  if (missingMre.length) throw new Error(`Block C: ${missingMre.length} reports could not be read: ${missingMre.slice(0, 10).join(', ')}. Not publishing.`);
 
   // ===== BLOCK D: fetch all unique SEV pages, concurrency 8 =====
   await page.evaluate(async () => {
@@ -163,20 +176,33 @@ try {
     };
     const items = [...new Map(Object.values(window.__MRE).flatMap(v => (v.sevs || [])).map(s => [s.id, s])).values()];
     window.__SEVTOTAL = items.length;
-    let idx = 0;
+    let idx = 0, todo = items;
     const worker = async () => {
-      while (idx < items.length) {
-        const it = items[idx++];
+      while (idx < todo.length) {
+        const it = todo[idx++];
         if (window.__SEV[it.id]) continue;
         try {
           const r = await fetch('/PublishedApprovals/SEVDetails/?id=' + it.id, { credentials: 'same-origin' });
           if (!r.ok) { window.__SEVERRS.push({ id: it.id, e: 'HTTP ' + r.status }); continue; }
-          window.__SEV[it.id] = window.__parseSEV(await r.text());
+          const v = window.__parseSEV(await r.text());
+          if (!v.sevNum) { window.__SEVERRS.push({ id: it.id, e: 'not a SEV page' }); continue; }
+          window.__SEV[it.id] = v;
         } catch (e) { window.__SEVERRS.push({ id: it.id, e: String(e).slice(0, 80) }); }
       }
     };
     window.__SEVDONE = null;
-    Promise.all(Array.from({ length: 8 }, worker)).then(() => { window.__SEVDONE = true; });
+    (async () => {
+      await Promise.all(Array.from({ length: 8 }, worker));
+      for (let i = 0; i < 3; i++) { // top-up passes, as for the reports
+        todo = items.filter(it => !window.__SEV[it.id]); idx = 0;
+        if (!todo.length) break;
+        await new Promise(r => setTimeout(r, 5000));
+        window.__SEVERRS = [];
+        await Promise.all(Array.from({ length: 4 }, worker));
+      }
+      window.__SEVMISSING = items.filter(it => !window.__SEV[it.id]).map(it => it.n);
+      window.__SEVDONE = true;
+    })();
   });
   // poll D
   for (;;) {
@@ -184,6 +210,54 @@ try {
     log('block D:', JSON.stringify(st));
     if (st.fin) break;
     await page.waitForTimeout(5000);
+  }
+
+  const missingSev = await page.evaluate(() => window.__SEVMISSING);
+  if (missingSev.length) throw new Error(`Block D: ${missingSev.length} SEV entries could not be read: ${missingSev.slice(0, 10).join(', ')}. Not publishing.`);
+
+  // ===== BLOCK D2: numbers on the SEVs Register that are in force now =====
+  // A SEV page keeps its old expiry after the entry is taken off the register, so the
+  // expiry alone is not enough: only entries on the "In Force" list count.
+  const regPage = await ctx.newPage(); // a second page: the first one holds the data of blocks C and D
+  await regPage.goto(SEV_LIST, { waitUntil: 'networkidle', timeout: 90000 });
+  await regPage.waitForTimeout(3000);
+  const reg = await regPage.evaluate(async () => {
+    let req = null;
+    const oOpen = XMLHttpRequest.prototype.open, oSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) { this.__u = u; return oOpen.apply(this, arguments); };
+    XMLHttpRequest.prototype.send = function (b) {
+      if (this.__u && /entity-grid-data/i.test(this.__u)) req = { url: this.__u, body: b };
+      return oSend.apply(this, arguments);
+    };
+    document.querySelector('.pagination a[data-page="2"]')?.click();
+    for (let i = 0; i < 30 && !req; i++) await new Promise(r => setTimeout(r, 400));
+    if (!req) return { error: 'grid request not captured' };
+    const token = document.querySelector('input[name="__RequestVerificationToken"]')?.value || '';
+    const nums = []; let rows = 0, pagingCookie = null;
+    for (let p = 1; p <= 30; p++) {
+      const body = JSON.parse(req.body);
+      body.page = p; body.pageSize = 250; body.pagingCookie = pagingCookie;
+      const r = await fetch(req.url, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', '__RequestVerificationToken': token },
+        body: JSON.stringify(body),
+      });
+      if (!r.ok) return { error: 'HTTP ' + r.status + ' page ' + p };
+      const j = await r.json();
+      for (const rec of j.Records || []) {
+        rows++;
+        const a = rec.Attributes.map(x => String(x.Value?.Value ?? x.Value ?? '')).find(v => /^SEV-\d{6}$/.test(v));
+        if (a) nums.push(a);
+      }
+      pagingCookie = j.NextPagePagingCookie;
+      if (!j.MoreRecords) break;
+    }
+    return { rows, nums: [...new Set(nums)] };
+  });
+  if (reg.error) throw new Error('Block D2 failed: ' + reg.error);
+  log('block D2: in force on the register =', reg.nums.length, 'of', reg.rows, 'rows');
+  if (reg.nums.length < MIN_IN_FORCE || reg.nums.length !== reg.rows) {
+    throw new Error(`Block D2: register list looks incomplete (${reg.nums.length}/${reg.rows}). Not publishing.`);
   }
 
   // ===== BLOCK E: build normalized payload (no chunking) =====
@@ -207,6 +281,7 @@ try {
   });
 
   const payload = JSON.parse(payloadStr);
+  payload.inForce = reg.nums;
   const nMre = Object.keys(payload.mre).length;
   const nSev = Object.keys(payload.sev).length;
   log('payload: mre =', nMre, '| sev =', nSev, '| notes =', payload.notes.length);
@@ -214,7 +289,7 @@ try {
     throw new Error(`Sanity check failed: too few records (mre=${nMre}, sev=${nSev}). Not publishing.`);
   }
 
-  writeFileSync('payload.json', payloadStr, 'utf-8');
+  writeFileSync('payload.json', JSON.stringify(payload), 'utf-8');
   log('wrote payload.json');
 } finally {
   await browser.close();
