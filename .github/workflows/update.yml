@@ -2,9 +2,12 @@ name: Update ROVER catalogue
 
 on:
   schedule:
-    # GitHub cron is UTC. 19:30 UTC Mon & Thu ≈ early morning Tue/Fri in Sydney.
-    # Adjust if you want a different Sydney time (Sydney = UTC+10, or UTC+11 in DST).
-    - cron: '30 19 * * 1,4'
+    # GitHub cron is UTC. 19:30 UTC ≈ 5:30 or 6:30 in Sydney, every day.
+    # Daily, because the department can take an entry off the register before its expiry.
+    - cron: '30 19 * * *'
+  push:
+    branches: [main]
+    paths: [overrides.json]   # a checked correction is published at once
   workflow_dispatch: {}   # allows manual "Run workflow" from the Actions tab
 
 permissions:
@@ -20,6 +23,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 80
+    outputs:
+      scrape: ${{ steps.scrape.outcome }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,27 +42,48 @@ jobs:
           git commit -m "chore: keepalive $(date -u +%F)" || echo "nothing to commit"
           git push origin "HEAD:${GITHUB_REF_NAME}" || echo "push skipped"
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      # ROVER answers only addresses in Australia, so the scrape runs as a job in our Google Cloud project in Sydney.
+      # Sign-in is by GitHub's own short-lived token (Workload Identity Federation): no keys are stored anywhere.
+      - name: Sign in to Google Cloud
+        id: google
+        continue-on-error: true
+        uses: google-github-actions/auth@v3
         with:
-          node-version: '20'
+          workload_identity_provider: projects/911264053960/locations/global/workloadIdentityPools/github/providers/sev-catalogue
+          service_account: github-publisher@bestjdm-sev-catalogue.iam.gserviceaccount.com
 
-      - name: Install Playwright (Chromium)
+      - name: Setup gcloud
+        if: steps.google.outcome == 'success'
+        continue-on-error: true
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: bestjdm-sev-catalogue
+
+      - name: Scrape ROVER in Sydney -> payload.json
+        id: scrape
+        continue-on-error: true   # the catalogue still gets expiries and checked corrections; scrape-status below stays red
         run: |
-          npm install
-          npx playwright install --with-deps chromium
-
-      - name: Scrape ROVER -> payload.json
-        run: node scrape.mjs
+          gcloud run jobs execute sev-scrape --region australia-southeast1 --wait
+          gcloud storage cp gs://bestjdm-sev-catalogue-data/payload.json payload.json
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Build groups.json and index.html
+      - name: Build groups.json from the scrape
+        if: steps.scrape.outcome == 'success'
+        run: python build_groups.py
+
+      # ROVER did not serve the list: last published catalogue + overrides.json, without contacting ROVER.
+      - name: Build groups.json from the last published catalogue
+        if: steps.scrape.outcome != 'success'
         run: |
-          python build_groups.py
+          curl -fsS --retry 3 -o published.html https://sergeygiesh.github.io/SEV-catalogue/
+          python fallback.py published.html
+
+      - name: Build index.html
+        run: |
           python build_html.py
           mkdir -p _site
           cp index.html _site/index.html
@@ -76,3 +103,13 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # Keeps the run red while ROVER does not serve the list, so the failure is not missed.
+  scrape-status:
+    needs: [build, deploy]
+    if: always() && needs.build.outputs.scrape != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::ROVER was not read. The catalogue was rebuilt from the last published version and overrides.json."
+          exit 1
